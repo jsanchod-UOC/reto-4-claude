@@ -1,36 +1,51 @@
-import React, { useState, useEffect } from 'react';
-import {
-  Search,
-  FileText,
-  Users,
-  Shuffle,
-  ArrowRight,
-  Edit3,
-  Play,
-  AlertCircle,
-  CheckCircle2,
-  BookOpen,
-  RotateCcw,
-} from 'lucide-react';
+import { useEffect, useMemo, useState } from "react";
+import type { FormEvent } from "react";
 
-/**
- * Configuration array for available mystery cases.
- * Easy to extend later by adding new objects with `id`, `label`, and `title`.
- */
-const CASES_CONFIG = [
-  { id: 'case_1', label: 'Case 1', title: 'Case 1' },
-  { id: 'case_2', label: 'Case 2', title: 'Case 2' },
-  { id: 'case_3', label: 'Case 3', title: 'Case 3' },
+/* -------------------------------------------------------------------------- */
+/*  Config                                                                    */
+/* -------------------------------------------------------------------------- */
+
+type CaseItem = { id: string; title: string };
+
+// Add new cases here. They appear in the dropdown and in the random pool.
+const CASES: CaseItem[] = [
+  { id: "case_1", title: "Case 1" },
+  { id: "case_2", title: "Case 2" },
+  { id: "case_3", title: "Case 3" },
 ];
 
-const STORAGE_KEY = 'classroom_mystery_setup_v1';
+const RANDOM_VALUE = "random";
+const STORAGE_KEY = "murdle-session-v1";
+const NAME_COUNT = 4;
+const CHARACTER_IDS = ["character_1", "character_2", "character_3", "character_4"] as const;
 
-/**
- * Fisher-Yates Shuffle Algorithm
- * Returns a new shuffled copy of the input array without mutating it.
- */
-function fisherYatesShuffle(items) {
-  const arr = [...items];
+type CharacterId = (typeof CHARACTER_IDS)[number];
+type Assignment = Record<CharacterId, string>;
+type Screen = "intro" | "summary" | "play";
+
+type Session = {
+  screen: Screen;
+  names: string[]; // names in the order the user typed them
+  caseChoice: string; // "random" or a case id
+  assignment: Assignment | null; // locked, shuffled mapping
+  caseId: string | null; // locked case
+};
+
+const EMPTY_SESSION: Session = {
+  screen: "intro",
+  names: Array(NAME_COUNT).fill(""),
+  caseChoice: RANDOM_VALUE,
+  assignment: null,
+  caseId: null,
+};
+
+/* -------------------------------------------------------------------------- */
+/*  Helpers                                                                   */
+/* -------------------------------------------------------------------------- */
+
+// Fisher-Yates shuffle (returns a new array)
+function shuffle<T>(input: T[]): T[] {
+  const arr = [...input];
   for (let i = arr.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [arr[i], arr[j]] = [arr[j], arr[i]];
@@ -38,471 +53,334 @@ function fisherYatesShuffle(items) {
   return arr;
 }
 
-/**
- * Safely reads the saved game setup from localStorage.
- */
-function loadSavedState() {
+function loadSession(): Session {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw);
-  } catch (err) {
-    console.warn('Could not read saved mystery state:', err);
-    return null;
+    if (!raw) return EMPTY_SESSION;
+    const data = JSON.parse(raw) as Partial<Session>;
+    const names =
+      Array.isArray(data.names) && data.names.length === NAME_COUNT
+        ? data.names.map((n) => String(n))
+        : EMPTY_SESSION.names;
+    const validScreens: Screen[] = ["intro", "summary", "play"];
+    const screen = validScreens.includes(data.screen as Screen) ? (data.screen as Screen) : "intro";
+    const hasGame = !!data.assignment && !!data.caseId && CASES.some((c) => c.id === data.caseId);
+    return {
+      screen: hasGame ? screen : "intro",
+      names,
+      caseChoice: typeof data.caseChoice === "string" ? data.caseChoice : RANDOM_VALUE,
+      assignment: hasGame ? (data.assignment as Assignment) : null,
+      caseId: hasGame ? (data.caseId as string) : null,
+    };
+  } catch {
+    return EMPTY_SESSION;
   }
 }
 
-export default function App() {
-  // Screen state: 'intro' | 'summary' | 'play'
-  const [screen, setScreen] = useState('intro');
+function saveSession(session: Session) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+  } catch {
+    /* storage can be blocked; the app still works without it */
+  }
+}
 
-  // Form inputs (preserved when editing names)
-  const [names, setNames] = useState(['', '', '', '']);
-  const [selectedCaseOption, setSelectedCaseOption] = useState('random');
+function getCaseTitle(caseId: string | null): string {
+  return CASES.find((c) => c.id === caseId)?.title ?? "";
+}
 
-  // Validation error message shown on form submit / interaction
-  const [errorMessage, setErrorMessage] = useState('');
+type ValidationResult = { message: string | null; trimmed: string[] };
 
-  // Locked game assignment after clicking START
-  const [assignment, setAssignment] = useState(null);
+function validateNames(names: string[]): ValidationResult {
+  const trimmed = names.map((n) => n.trim());
+  if (trimmed.some((n) => n === "")) {
+    return { message: "Please write all 4 names.", trimmed };
+  }
+  const lower = trimmed.map((n) => n.toLowerCase());
+  if (new Set(lower).size !== lower.length) {
+    return { message: "Please use 4 different names.", trimmed };
+  }
+  return { message: null, trimmed };
+}
 
-  // Hydrate state from localStorage on initial mount
-  useEffect(() => {
-    const saved = loadSavedState();
-    if (saved) {
-      if (Array.isArray(saved.names) && saved.names.length === 4) {
-        setNames(saved.names);
-      }
-      if (saved.selectedCaseOption) {
-        setSelectedCaseOption(saved.selectedCaseOption);
-      }
-      if (saved.assignment) {
-        setAssignment(saved.assignment);
-      }
-      if (
-        saved.screen === 'summary' ||
-        saved.screen === 'play' ||
-        saved.screen === 'intro'
-      ) {
-        // Only restore summary/play if an assignment exists
-        if (saved.screen !== 'intro' && saved.assignment) {
-          setScreen(saved.screen);
-        } else {
-          setScreen('intro');
-        }
-      }
-    }
-  }, []);
+/* -------------------------------------------------------------------------- */
+/*  Shared UI                                                                 */
+/* -------------------------------------------------------------------------- */
 
-  // Persist changes to localStorage
-  const persistState = (nextState) => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-    } catch (err) {
-      console.warn('Could not save mystery state:', err);
-    }
-  };
+const focusRing =
+  "focus:outline-none focus-visible:ring-2 focus-visible:ring-[#7a1f2b] focus-visible:ring-offset-2 focus-visible:ring-offset-[#fbf8f1]";
 
-  /**
-   * Validates the 4 student names:
-   * - Trims whitespace
-   * - Checks none are empty
-   * - Checks all 4 are unique (case-insensitive)
-   */
-  const validateNames = (rawNames) => {
-    const trimmed = rawNames.map((n) => n.trim());
+function PrimaryButton(props: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  const { className = "", ...rest } = props;
+  return (
+    <button
+      {...rest}
+      className={`inline-flex min-h-12 items-center justify-center rounded-md bg-[#7a1f2b] px-8 py-3 text-base font-semibold tracking-wide text-white transition-colors hover:bg-[#631924] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 ${focusRing} ${className}`}
+    />
+  );
+}
 
-    if (trimmed.some((n) => n.length === 0)) {
-      return { valid: false, error: 'Please write all 4 names.', trimmed };
-    }
+function SecondaryButton(props: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  const { className = "", ...rest } = props;
+  return (
+    <button
+      {...rest}
+      className={`inline-flex min-h-12 items-center justify-center rounded-md border border-slate-400 bg-transparent px-8 py-3 text-base font-semibold tracking-wide text-slate-800 transition-colors hover:border-[#7a1f2b] hover:text-[#7a1f2b] ${focusRing} ${className}`}
+    />
+  );
+}
 
-    const lowerSet = new Set(trimmed.map((n) => n.toLowerCase()));
-    if (lowerSet.size !== 4) {
-      return { valid: false, error: 'Please use 4 different names.', trimmed };
-    }
+// A sheet of notebook paper: ruled lines and a burgundy margin line.
+function Notebook({ children }: { children: React.ReactNode }) {
+  return (
+    <main className="relative mx-auto w-full max-w-xl overflow-hidden rounded-lg border border-slate-300 bg-[#fbf8f1] shadow-sm">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          backgroundImage:
+            "repeating-linear-gradient(to bottom, transparent 0, transparent 31px, rgba(71,85,105,0.10) 31px, rgba(71,85,105,0.10) 32px)",
+        }}
+      />
+      <div aria-hidden="true" className="absolute inset-y-0 left-8 w-px bg-[#7a1f2b]/40 sm:left-10" />
+      <div className="relative py-8 pl-14 pr-6 sm:py-10 sm:pl-20 sm:pr-10">{children}</div>
+    </main>
+  );
+}
 
-    return { valid: true, error: '', trimmed };
-  };
+/* -------------------------------------------------------------------------- */
+/*  Screen 1: Intro                                                           */
+/* -------------------------------------------------------------------------- */
 
-  // Live validation status for subtle UI feedback
-  const liveValidation = validateNames(names);
+function Intro({
+  names,
+  caseChoice,
+  onNamesChange,
+  onCaseChange,
+  onStart,
+}: {
+  names: string[];
+  caseChoice: string;
+  onNamesChange: (names: string[]) => void;
+  onCaseChange: (value: string) => void;
+  onStart: () => void;
+}) {
+  const [touched, setTouched] = useState(false);
+  const { message } = useMemo(() => validateNames(names), [names]);
+  const showError = touched && message !== null;
 
-  // Update individual student input field
-  const handleNameChange = (index, value) => {
-    const updated = [...names];
-    updated[index] = value;
-    setNames(updated);
-    if (errorMessage) {
-      setErrorMessage('');
-    }
-  };
+  function updateName(index: number, value: string) {
+    const next = [...names];
+    next[index] = value;
+    onNamesChange(next);
+  }
 
-  // Handle Screen 1 -> Screen 2 (START button)
-  const handleStart = (e) => {
+  function handleSubmit(e: FormEvent) {
     e.preventDefault();
-
-    const { valid, error, trimmed } = validateNames(names);
-    if (!valid) {
-      setErrorMessage(error);
-      return;
-    }
-
-    // Shuffle the 4 entered names using Fisher-Yates
-    const shuffledNames = fisherYatesShuffle(trimmed);
-
-    // Map shuffled names to fixed internal IDs (without revealing secret roles)
-    const characterMap = {
-      character_1: shuffledNames[0],
-      character_2: shuffledNames[1],
-      character_3: shuffledNames[2],
-      character_4: shuffledNames[3],
-    };
-
-    // Determine the case (random or chosen)
-    let chosenCase;
-    if (selectedCaseOption === 'random') {
-      const randomIndex = Math.floor(Math.random() * CASES_CONFIG.length);
-      chosenCase = CASES_CONFIG[randomIndex];
-    } else {
-      chosenCase =
-        CASES_CONFIG.find((c) => c.id === selectedCaseOption) ||
-        CASES_CONFIG[0];
-    }
-
-    const newAssignment = {
-      caseId: chosenCase.id,
-      caseName: chosenCase.title,
-      wasRandomCase: selectedCaseOption === 'random',
-      characters: characterMap,
-      createdAt: new Date().toISOString(),
-    };
-
-    setNames(trimmed);
-    setAssignment(newAssignment);
-    setErrorMessage('');
-    setScreen('summary');
-
-    persistState({
-      screen: 'summary',
-      names: trimmed,
-      selectedCaseOption,
-      assignment: newAssignment,
-    });
-  };
-
-  // Handle Screen 2 -> Screen 1 (EDIT NAMES button)
-  const handleEditNames = () => {
-    setScreen('intro');
-    setErrorMessage('');
-    persistState({
-      screen: 'intro',
-      names,
-      selectedCaseOption,
-      assignment,
-    });
-  };
-
-  // Handle Screen 2 -> Screen 3 (PLAY button)
-  const handlePlay = () => {
-    setScreen('play');
-    persistState({
-      screen: 'play',
-      names,
-      selectedCaseOption,
-      assignment,
-    });
-  };
-
-  // Optional helper on the placeholder screen to start a brand new game
-  const handleResetGame = () => {
-    const emptyNames = ['', '', '', ''];
-    setNames(emptyNames);
-    setSelectedCaseOption('random');
-    setAssignment(null);
-    setErrorMessage('');
-    setScreen('intro');
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch (err) {
-      console.warn('Could not clear saved state:', err);
-    }
-  };
-
-  // Render content based on current screen (switch/case navigation)
-  const renderScreen = () => {
-    switch (screen) {
-      case 'summary':
-        return (
-          <div className="space-y-6">
-            {/* Header */}
-            <div className="text-center border-b border-stone-200 pb-5">
-              <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-slate-900 text-amber-50 mb-3 shadow-sm">
-                <FileText className="w-6 h-6" />
-              </div>
-              <h1 className="text-3xl font-serif font-bold text-slate-900 tracking-tight">
-                Game Summary
-              </h1>
-              <p className="text-sm text-slate-600 mt-1">
-                Check the case and the students before you begin.
-              </p>
-            </div>
-
-            {/* Case Block */}
-            <div className="bg-amber-50/70 border border-stone-300/80 rounded-xl p-4 sm:p-5 flex items-center gap-4">
-              <div className="w-10 h-10 rounded-lg bg-[#7a1f32] text-white flex items-center justify-center shrink-0">
-                <BookOpen className="w-5 h-5" />
-              </div>
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  Selected Mystery
-                </p>
-                <p className="text-xl font-serif font-bold text-slate-900">
-                  Case: {assignment?.caseName}
-                </p>
-              </div>
-            </div>
-
-            {/* Character List */}
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-2">
-                  <Users className="w-4 h-4 text-[#7a1f32]" />
-                  Characters
-                </h2>
-                <span className="text-xs text-slate-500 flex items-center gap-1">
-                  <Shuffle className="w-3.5 h-3.5" />
-                  Random order locked
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {[1, 2, 3, 4].map((num) => {
-                  const key = `character_${num}`;
-                  const assignedName = assignment?.characters?.[key] || '';
-                  return (
-                    <div
-                      key={key}
-                      className="bg-white border border-stone-200 rounded-xl px-4 py-3.5 shadow-sm flex items-center gap-3"
-                    >
-                      <span className="w-7 h-7 rounded-full bg-slate-100 border border-stone-200 text-slate-700 text-xs font-bold flex items-center justify-center shrink-0">
-                        {num}
-                      </span>
-                      <div className="min-w-0">
-                        <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 block">
-                          Character {num}:
-                        </span>
-                        <span className="text-base font-bold text-slate-900 truncate block">
-                          {assignedName}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Action Buttons */}
-            <div className="pt-3 flex flex-col-reverse sm:flex-row gap-3">
-              <button
-                type="button"
-                onClick={handleEditNames}
-                className="w-full sm:w-auto flex-1 inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-xl border border-stone-300 bg-white text-slate-800 font-semibold text-sm hover:bg-stone-50 hover:border-stone-400 active:scale-[0.99] transition cursor-pointer"
-              >
-                <Edit3 className="w-4 h-4" />
-                EDIT NAMES
-              </button>
-
-              <button
-                type="button"
-                onClick={handlePlay}
-                className="w-full sm:w-auto flex-1 inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-slate-900 text-white font-semibold text-sm shadow-md hover:bg-[#7a1f32] active:scale-[0.99] transition cursor-pointer"
-              >
-                <Play className="w-4 h-4 fill-current" />
-                PLAY
-              </button>
-            </div>
-          </div>
-        );
-
-      case 'play':
-        return (
-          <div className="text-center py-6 sm:py-10 space-y-6">
-            <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-emerald-50 border-2 border-emerald-200 text-emerald-700 mx-auto">
-              <CheckCircle2 className="w-8 h-8" />
-            </div>
-
-            <div className="space-y-2">
-              <p className="text-xs font-semibold uppercase tracking-widest text-[#7a1f32]">
-                Case File Opened
-              </p>
-              <h1 className="text-3xl font-serif font-bold text-slate-900">
-                Ready to investigate {assignment?.caseName}!
-              </h1>
-              <p className="text-slate-600 text-sm max-w-md mx-auto">
-                All four student roles are secretly locked in your notebook.
-                The game board will appear here next.
-              </p>
-            </div>
-
-            <div className="bg-stone-50 border border-stone-200 rounded-xl p-4 max-w-sm mx-auto text-left space-y-1.5">
-              <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
-                Active Suspects
-              </p>
-              {[1, 2, 3, 4].map((num) => (
-                <div
-                  key={num}
-                  className="flex items-center justify-between text-sm py-1 border-b border-stone-200/70 last:border-b-0"
-                >
-                  <span className="text-slate-500 font-medium">
-                    Character {num}:
-                  </span>
-                  <span className="font-bold text-slate-900">
-                    {assignment?.characters?.[`character_${num}`]}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
-              <button
-                type="button"
-                onClick={handleEditNames}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl border border-stone-300 bg-white text-slate-700 font-semibold text-sm hover:bg-stone-50 transition cursor-pointer"
-              >
-                <Edit3 className="w-4 h-4" />
-                Back to Setup
-              </button>
-              <button
-                type="button"
-                onClick={handleResetGame}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-slate-900 text-white font-semibold text-sm hover:bg-slate-800 transition cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" />
-                New Game
-              </button>
-            </div>
-          </div>
-        );
-
-      case 'intro':
-      default:
-        return (
-          <form onSubmit={handleStart} noValidate className="space-y-6">
-            {/* Title & Intro */}
-            <div className="text-center border-b border-stone-200 pb-5">
-              <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-slate-900 text-amber-50 mb-3 shadow-sm">
-                <Search className="w-6 h-6" />
-              </div>
-              <h1 className="text-3xl font-serif font-bold text-slate-900 tracking-tight">
-                Solve the Mystery
-              </h1>
-              <p className="text-slate-700 text-base mt-1.5">
-                Write the names of the four students in this story.
-              </p>
-              <p className="text-xs text-slate-500 mt-2 inline-flex items-center gap-1.5 bg-stone-100 border border-stone-200 px-3 py-1 rounded-full">
-                <Shuffle className="w-3.5 h-3.5 text-[#7a1f32]" />
-                The order does not matter. Roles are random in every game.
-              </p>
-            </div>
-
-            {/* 4 Required Student Inputs */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {names.map((name, idx) => (
-                <div key={idx} className="space-y-1.5">
-                  <label
-                    htmlFor={`student-${idx + 1}`}
-                    className="block text-sm font-semibold text-slate-800"
-                  >
-                    Student {idx + 1}
-                  </label>
-                  <input
-                    id={`student-${idx + 1}`}
-                    type="text"
-                    required
-                    value={name}
-                    onChange={(e) => handleNameChange(idx, e.target.value)}
-                    placeholder="Name..."
-                    autoComplete="off"
-                    className="w-full px-4 py-3 rounded-xl bg-white border border-stone-300 text-slate-900 placeholder-stone-400 shadow-sm focus:outline-none focus:ring-2 focus:ring-slate-900/20 focus:border-slate-900 transition"
-                  />
-                </div>
-              ))}
-            </div>
-
-            {/* Case Selector */}
-            <div className="space-y-1.5 pt-1">
-              <label
-                htmlFor="case-selector"
-                className="block text-sm font-semibold text-slate-800"
-              >
-                Choose a case
-              </label>
-              <select
-                id="case-selector"
-                value={selectedCaseOption}
-                onChange={(e) => setSelectedCaseOption(e.target.value)}
-                className="w-full px-4 py-3 rounded-xl bg-white border border-stone-300 text-slate-900 shadow-sm focus:outline-none focus:ring-2 focus:ring-slate-900/20 focus:border-slate-900 transition cursor-pointer"
-              >
-                <option value="random">Random</option>
-                {CASES_CONFIG.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Validation Error Box */}
-            {errorMessage && (
-              <div
-                role="alert"
-                className="flex items-center gap-2.5 p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-sm font-medium"
-              >
-                <AlertCircle className="w-5 h-5 shrink-0 text-[#7a1f32]" />
-                <span>{errorMessage}</span>
-              </div>
-            )}
-
-            {/* Main Submit Button */}
-            <div className="pt-2">
-              <button
-                type="submit"
-                className={`w-full inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl font-semibold text-base shadow-md transition cursor-pointer ${
-                  liveValidation.valid
-                    ? 'bg-slate-900 text-white hover:bg-[#7a1f32] active:scale-[0.99]'
-                    : 'bg-slate-300 text-slate-600 hover:bg-slate-400'
-                }`}
-              >
-                START
-                <ArrowRight className="w-5 h-5" />
-              </button>
-            </div>
-          </form>
-        );
-    }
-  };
+    setTouched(true);
+    if (message === null) onStart();
+  }
 
   return (
-    <div className="min-h-screen w-full bg-[#f7f4ec] text-slate-900 flex flex-col items-center justify-center p-4 sm:p-6 md:p-8 selection:bg-[#7a1f32] selection:text-white">
-      {/* Subtle Detective Notebook Top Bar */}
-      <div className="w-full max-w-xl mb-4 flex items-center justify-between px-1 text-xs font-semibold uppercase tracking-widest text-slate-500">
-        <span className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-[#7a1f32]" />
-          Detective Notebook
-        </span>
-        <span>
-          {screen === 'intro' && 'Step 1 of 2'}
-          {screen === 'summary' && 'Step 2 of 2'}
-          {screen === 'play' && 'Ready'}
-        </span>
-      </div>
+    <Notebook>
+      <h1 className="font-serif text-4xl font-bold leading-tight text-slate-900 sm:text-5xl">
+        Solve the Mystery
+      </h1>
+      <p className="mt-4 text-lg leading-relaxed text-slate-800">
+        Write the names of the four students in this story.
+      </p>
+      <p className="mt-2 text-base leading-relaxed text-slate-600">
+        The order does not matter. Roles are random in every game.
+      </p>
 
-      {/* Main Notebook Card */}
-      <main className="w-full max-w-xl bg-[#fffdf8] border border-stone-300 rounded-2xl shadow-[0_12px_40px_rgba(15,23,42,0.08)] overflow-hidden">
-        {/* Accent Top Strip */}
-        <div className="h-1.5 w-full bg-gradient-to-r from-slate-900 via-[#7a1f32] to-slate-900" />
-        <div className="p-6 sm:p-8">{renderScreen()}</div>
-      </main>
+      <form onSubmit={handleSubmit} noValidate className="mt-8 space-y-5">
+        {names.map((value, i) => (
+          <div key={i}>
+            <label htmlFor={`student-${i + 1}`} className="mb-1 block text-base font-semibold text-slate-800">
+              Student {i + 1}
+            </label>
+            <input
+              id={`student-${i + 1}`}
+              type="text"
+              required
+              autoComplete="off"
+              maxLength={30}
+              placeholder="Name..."
+              value={value}
+              onChange={(e) => updateName(i, e.target.value)}
+              onBlur={() => setTouched(true)}
+              aria-invalid={showError && value.trim() === ""}
+              aria-describedby={showError ? "names-error" : undefined}
+              className={`w-full rounded-md border border-slate-300 bg-white/80 px-4 py-3 text-base text-slate-900 placeholder:text-slate-400 ${focusRing} focus:border-[#7a1f2b]`}
+            />
+          </div>
+        ))}
+
+        <div>
+          <label htmlFor="case-select" className="mb-1 block text-base font-semibold text-slate-800">
+            Choose a case
+          </label>
+          <select
+            id="case-select"
+            value={caseChoice}
+            onChange={(e) => onCaseChange(e.target.value)}
+            className={`w-full rounded-md border border-slate-300 bg-white/80 px-4 py-3 text-base text-slate-900 ${focusRing} focus:border-[#7a1f2b]`}
+          >
+            <option value={RANDOM_VALUE}>Random</option>
+            {CASES.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.title}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div id="names-error" role="alert" aria-live="polite" className="min-h-6">
+          {showError && <p className="text-base font-semibold text-[#7a1f2b]">{message}</p>}
+        </div>
+
+        <PrimaryButton type="submit" disabled={message !== null} className="w-full sm:w-auto">
+          START
+        </PrimaryButton>
+      </form>
+    </Notebook>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Screen 2: Summary                                                         */
+/* -------------------------------------------------------------------------- */
+
+function Summary({
+  caseTitle,
+  assignment,
+  onEdit,
+  onPlay,
+}: {
+  caseTitle: string;
+  assignment: Assignment;
+  onEdit: () => void;
+  onPlay: () => void;
+}) {
+  return (
+    <Notebook>
+      <h1 className="font-serif text-4xl font-bold leading-tight text-slate-900 sm:text-5xl">Game Summary</h1>
+
+      <p className="mt-6 text-xl text-slate-800">
+        <span className="font-semibold">Case: </span>
+        {caseTitle}
+      </p>
+
+      <dl className="mt-6 divide-y divide-slate-300 border-y border-slate-300">
+        {CHARACTER_IDS.map((id, i) => (
+          <div key={id} className="flex flex-wrap items-baseline gap-x-3 py-3 text-lg">
+            <dt className="font-semibold text-slate-800">Character {i + 1}:</dt>
+            <dd className="break-words text-[#7a1f2b]">{assignment[id]}</dd>
+          </div>
+        ))}
+      </dl>
+
+      <div className="mt-8 flex flex-col gap-3 sm:flex-row">
+        <SecondaryButton type="button" onClick={onEdit}>
+          EDIT NAMES
+        </SecondaryButton>
+        <PrimaryButton type="button" onClick={onPlay}>
+          PLAY
+        </PrimaryButton>
+      </div>
+    </Notebook>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Screen 3: Placeholder                                                     */
+/* -------------------------------------------------------------------------- */
+
+function PlayPlaceholder({ caseTitle, onReset }: { caseTitle: string; onReset: () => void }) {
+  return (
+    <Notebook>
+      <h1 className="font-serif text-3xl font-bold leading-tight text-slate-900 sm:text-4xl">
+        Ready to investigate {caseTitle}!
+      </h1>
+      <button
+        type="button"
+        onClick={onReset}
+        className={`mt-8 rounded text-base text-slate-600 underline underline-offset-4 hover:text-[#7a1f2b] ${focusRing}`}
+      >
+        Start a new game
+      </button>
+    </Notebook>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  App                                                                       */
+/* -------------------------------------------------------------------------- */
+
+export default function App() {
+  const [session, setSession] = useState<Session>(loadSession);
+
+  // Keep localStorage in sync so a page reload restores the same game.
+  useEffect(() => {
+    saveSession(session);
+  }, [session]);
+
+  function handleStart() {
+    const { trimmed, message } = validateNames(session.names);
+    if (message) return;
+
+    // Randomly assign the 4 names to the fixed character ids.
+    const shuffled = shuffle(trimmed);
+    const assignment = CHARACTER_IDS.reduce((acc, id, i) => {
+      acc[id] = shuffled[i];
+      return acc;
+    }, {} as Assignment);
+
+    const caseId =
+      session.caseChoice === RANDOM_VALUE || !CASES.some((c) => c.id === session.caseChoice)
+        ? CASES[Math.floor(Math.random() * CASES.length)].id
+        : session.caseChoice;
+
+    setSession({ ...session, names: trimmed, assignment, caseId, screen: "summary" });
+  }
+
+  function handleEdit() {
+    // Go back to the form. The names the user typed stay in the inputs.
+    setSession({ ...session, assignment: null, caseId: null, screen: "intro" });
+  }
+
+  function handlePlay() {
+    setSession({ ...session, screen: "play" });
+  }
+
+  function handleReset() {
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+    setSession(EMPTY_SESSION);
+  }
+
+  const caseTitle = getCaseTitle(session.caseId);
+
+  return (
+    <div className="min-h-screen bg-[#f4efe4] px-4 py-8 font-sans text-slate-800 sm:py-14">
+      {session.screen === "intro" && (
+        <Intro
+          names={session.names}
+          caseChoice={session.caseChoice}
+          onNamesChange={(names) => setSession((s) => ({ ...s, names }))}
+          onCaseChange={(caseChoice) => setSession((s) => ({ ...s, caseChoice }))}
+          onStart={handleStart}
+        />
+      )}
+
+      {session.screen === "summary" && session.assignment && (
+        <Summary caseTitle={caseTitle} assignment={session.assignment} onEdit={handleEdit} onPlay={handlePlay} />
+      )}
+
+      {session.screen === "play" && <PlayPlaceholder caseTitle={caseTitle} onReset={handleReset} />}
     </div>
   );
 }
